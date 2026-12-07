@@ -1,0 +1,1336 @@
+---
+title: "Untitled"
+output: word_document
+date: "2026-11-23"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+library(tidyverse)
+library(rsample)
+library(glmnet)
+library(pROC)
+library(broom)
+library(scales)
+library(Rmisc)
+
+dat <- read.csv(
+  "C:\\Users\\JRK\\OneDrive\\Desktop\\Data\\educ790_ai_quant_methods\\pronoun_embeddings.csv",
+  stringsAsFactors = FALSE,
+  check.names = FALSE,
+  fileEncoding = "UTF-8"
+)
+```
+
+## R Markdown
+
+This is an R Markdown document. Markdown is a simple formatting syntax for authoring HTML, PDF, and MS Word documents. For more details on using R Markdown see <http://rmarkdown.rstudio.com>.
+
+When you click the **Knit** button a document will be generated that includes both content as well as the output of any embedded R code chunks within the document. You can embed an R code chunk like this:
+
+```{r cars}
+embedding_cols <- grep("^emb_[0-9]+$", names(dat), value = TRUE)
+
+X <- as.matrix(dat[, embedding_cols, drop = FALSE])
+storage.mode(X) <- "double"
+
+# Check the number of embeddings and dimensions
+dim(X)
+stopifnot(!anyNA(X), all(is.finite(X)))
+```
+
+## Including Plots
+
+You can also embed plots, for example:
+
+```{r pressure, echo=FALSE}
+library("psych")
+dat<-dat %>% mutate(amb_num=if_else(ambiguity=="ambiguous",1,0))
+sg_he<-dat %>% filter(type=="source goal"&pronoun=="he")
+sg_she<-dat %>% filter(type=="source goal"&pronoun=="she")
+
+ic_he<-dat %>% filter(type=="implicit causality"&pronoun=="he")
+ic_she<-dat %>% filter(type=="implicit causality"&pronoun=="she")
+table(ic_he$main_verb)
+ic_he %>% write_csv("ic_he.csv")
+sg_he %>% write_csv("sg_he.csv")
+
+```
+
+```{r}
+embedding_cols_sg_he<- grep(
+  "^emb_[0-9]+$",
+  names(sg_he),
+  value = TRUE
+)
+
+stopifnot(length(embedding_cols_sg_he) > 0L)
+
+embedding_cols_sg_she<- grep(
+  "^emb_[0-9]+$",
+  names(sg_she),
+  value = TRUE
+)
+
+stopifnot(length(embedding_cols_sg_she) > 0L)
+
+embedding_cols_ic_he<- grep(
+  "^emb_[0-9]+$",
+  names(ic_he),
+  value = TRUE
+)
+
+stopifnot(length(embedding_cols_ic_he) > 0L)
+
+embedding_cols_ic_she<- grep(
+  "^emb_[0-9]+$",
+  names(ic_she),
+  value = TRUE
+)
+
+stopifnot(length(embedding_cols_ic_she) > 0L)
+
+
+```
+
+```{r}
+set.seed(2026)
+
+sg_split <- group_initial_split(
+  sg_he,
+  prop = 0.8,
+  group="main_verb"
+)
+
+sg_train <- training(sg_split)
+sg_test  <- testing(sg_split)
+
+train_model <- data.frame(amb_num = sg_train$amb_num)
+train_model$embedding <- as.matrix(
+  sg_train[, embedding_cols_sg_he, drop = FALSE]
+)
+
+test_model <- data.frame(amb_num = sg_test$amb_num)
+test_model$embedding <- as.matrix(
+  sg_test[, embedding_cols_sg_he, drop = FALSE]
+)
+diff_gender<-data.frame(amb_num = sg_she$amb_num)
+diff_gender$embedding <- as.matrix(
+  sg_she[, embedding_cols_sg_she, drop = FALSE]
+)
+```
+
+```{r}
+get_metrics <- function(actual, predicted, probs) {
+  cm <- table(
+    factor(predicted, levels = c(0, 1)),
+    factor(actual,    levels = c(0, 1))
+  )
+  
+  TN <- cm["0", "0"]
+  FP <- cm["1", "0"]
+  FN <- cm["0", "1"]
+  TP <- cm["1", "1"]
+  
+  sensitivity <- ifelse((TP + FN) > 0, TP / (TP + FN), NA_real_)
+  specificity <- ifelse((TN + FP) > 0, TN / (TN + FP), NA_real_)
+  accuracy    <- sum(diag(cm)) / sum(cm)
+  precision   <- ifelse((TP + FP) > 0, TP / (TP + FP), NA_real_)
+  
+  roc_obj <- pROC::roc(
+  actual, probs,
+  levels = c(0, 1),
+  direction = "<",
+  quiet = TRUE
+)
+  auc_val <- as.numeric(auc(roc_obj))
+  
+  tibble(
+    Sensitivity = sensitivity,
+    Specificity = specificity,
+    Accuracy    = accuracy,
+    Precision   = precision,
+    AUC         = auc_val
+  )
+}
+
+```
+
+```{r}
+
+X_train <- train_model$embedding
+X_test  <- test_model$embedding
+y_train <- train_model$amb_num
+
+pron_test <- as.matrix(
+  sg_she[, colnames(X_train), drop = FALSE]
+)
+
+stopifnot(
+  identical(colnames(X_train), colnames(pron_test)),
+  all(is.finite(pron_test))
+)
+stopifnot(
+  identical(colnames(X_train), colnames(X_test)),
+  all(is.finite(X_train)),
+  all(is.finite(X_test)),
+  !anyNA(y_train),
+  all(y_train %in% c(0, 1)),
+  length(unique(y_train)) == 2L
+)
+
+ 
+stopifnot(min(table(y_train)) >= 5L)
+
+set.seed(2026)
+
+# Assign whole verbs to folds
+verbs <- unique(sg_train$main_verb)
+stopifnot(length(verbs) >= 5L, !anyNA(verbs))
+
+verb_fold <- sample(rep(1:5, length.out = length(verbs)))
+
+# Each training row gets the fold assigned to its verb
+fold_id <- verb_fold[
+  match(sg_train$main_verb, verbs)
+]
+
+# Check that every fold contains both outcomes
+table(Fold = fold_id, Outcome = y_train)
+
+logit_fit <- cv.glmnet(
+  x = X_train,
+  y = y_train,
+  family = "binomial",
+  alpha = 0,
+  foldid = fold_id,
+  type.measure = "deviance",
+  standardize = TRUE
+)
+
+full_logit_probs <- as.numeric(predict(
+  logit_fit,
+  newx = X_test,
+  s = "lambda.1se",
+  type = "response"
+))
+
+full_logit_class <- as.integer(full_logit_probs >= 0.5)
+
+full_metrics <- get_metrics(
+  actual = sg_test$amb_num,
+  predicted = full_logit_class,
+  probs = full_logit_probs
+)
+
+print(full_metrics)
+
+# Attach predictions to sentences and all their original data
+test_results <- sg_test
+test_results$predicted_probability <- full_logit_probs
+test_results$predicted_class <- full_logit_class
+
+
+```
+```{r}
+roc_sg_he <- roc(sg_test$amb_num, full_logit_probs,
+                 levels = c(0, 1),
+                  direction = "<",
+                  quiet = TRUE)
+
+ 
+
+# 2. Plot with ggroc()
+ggroc(roc_sg_he, colour = "#233f7d",  linewidth= 1.2) +
+  geom_abline(intercept = 1, slope = 1, linetype = "dashed", color = "red") +
+  labs(
+    title = paste0("Transfer of Possession 'he' pronouns ROC Curve (AUC = ", round(auc(roc_sg_he), 3), ")"),
+    x = "Specificity",
+    y = "Sensitivity"
+  ) +
+  theme_classic()
+
+```
+
+```{r}
+library(probably)
+# Overall calibration plot
+test_results %>%
+  mutate(calibration_truth = factor(amb_num, levels = c(0, 1))) %>%
+  probably::cal_plot_breaks(
+    truth = calibration_truth,
+    estimate = predicted_probability,
+    event_level = "second",
+    num_breaks = 10
+  ) +
+  labs(
+    title = "Calibration Plot",
+    subtitle = "Transfer of Possession-he pronouns"
+  )
+brier_overall <- mean(
+(test_results$amb_num - test_results$predicted_probability)^2,
+na.rm = TRUE
+)
+cat("Overall Brier score:", round(brier_overall, 4), "\n")
+```
+
+
+```{r}
+# How many test observations belong to each class?
+table(sg_test$amb_num)
+
+# Actual numbers of correct and incorrect predictions
+with(test_results, table(
+  Actual = amb_num,
+  Predicted = predicted_class
+))
+
+# Compare against always predicting the training majority class
+majority_class <- as.integer(mean(y_train) >= 0.5)
+
+mean(sg_test$amb_num == majority_class)
+
+# Inspect sentences alongside predictions
+test_results[, c(
+  "sentence",
+  "ambiguity",
+  "amb_num",
+  "predicted_probability",
+  "predicted_class"
+)]
+```
+```{r}
+diff_logit_probs <- as.numeric(predict(
+  logit_fit,
+  newx = pron_test,
+  s = "lambda.1se",
+  type = "response"
+))
+
+diff_logit_class <- as.integer(diff_logit_probs >= 0.5)
+
+diff_metrics <- get_metrics(
+  actual = diff_gender$amb_num,
+  predicted = diff_logit_class,
+  probs = diff_logit_probs
+)
+
+print(diff_metrics)
+
+# Attach predictions to sentences and all their original data
+she_results <- sg_she
+she_results$predicted_probability <- diff_logit_probs
+she_results$predicted_class <- diff_logit_class
+
+with(she_results, table(
+  Actual = amb_num,
+  Predicted = predicted_class
+))
+
+with(she_results,
+     tapply(predicted_probability, amb_num, summary))
+
+```
+```{r}
+roc_sg_diff <- roc(sg_she$amb_num, diff_logit_probs)
+ 
+
+# 2. Plot with ggroc()
+ggroc(roc_sg_diff, colour = "darkred",  linewidth= 1.2) +
+  geom_abline(intercept = 1, slope = 1, linetype = "dashed", color = "red") +
+  labs(
+    title = paste0("TOP He-She ROC Curve (AUC = ", round(auc(roc_sg_diff), 3), ")"),
+    x = "Specificity",
+    y = "Sensitivity"
+  ) +
+  theme_classic()
+
+```
+
+```{r}
+she_results %>% filter(predicted_class == 1&amb_num==0) %>%
+  select(sentence, ambiguity,main_verb, amb_num, predicted_probability)%>% summarySE(measurevar="predicted_probability", groupvars=c("main_verb"))
+```
+```{r}
+sg_split2 <- group_initial_split(
+  sg_she,
+  prop = 0.8,
+  group="main_verb"
+)
+
+sg_train_she <- training(sg_split2)
+sg_test_she  <- testing(sg_split2)
+
+train_model_she <- data.frame(amb_num = sg_train_she$amb_num)
+train_model_she$embedding <- as.matrix(
+  sg_train_she[, embedding_cols_sg_she, drop = FALSE]
+)
+
+test_model_she <- data.frame(amb_num = sg_test_she$amb_num)
+test_model_she$embedding <- as.matrix(
+  sg_test_she[, embedding_cols_sg_she, drop = FALSE]
+)
+diff_gender_he<-data.frame(amb_num = sg_he$amb_num)
+diff_gender_he$embedding <- as.matrix(
+  sg_he[, embedding_cols_sg_he, drop = FALSE]
+)
+
+```
+```{r}
+X_train_she <- train_model_she$embedding
+X_test_she  <- test_model_she$embedding
+y_train_she <- train_model_she$amb_num
+
+pron_test_he <- as.matrix(
+  sg_he[, colnames(X_train_she), drop = FALSE]
+)
+
+stopifnot(
+  identical(colnames(X_train_she), colnames(pron_test_he)),
+  all(is.finite(pron_test_he))
+)
+stopifnot(
+  identical(colnames(X_train_she), colnames(X_test_she)),
+  all(is.finite(X_train_she)),
+  all(is.finite(X_test_she)),
+  !anyNA(y_train_she),
+  all(y_train_she %in% c(0, 1)),
+  length(unique(y_train_she)) == 2L
+)
+
+ 
+stopifnot(min(table(y_train_she)) >= 5L)
+
+set.seed(2026)
+
+# Assign whole verbs to folds
+verbs2 <- unique(sg_train_she$main_verb)
+stopifnot(length(verbs2) >= 5L, !anyNA(verbs2))
+
+verb_fold2 <- sample(rep(1:5, length.out = length(verbs2)))
+
+# Each training row gets the fold assigned to its verb
+fold_id2 <- verb_fold2[
+  match(sg_train_she$main_verb, verbs2)
+]
+
+# Check that every fold contains both outcomes
+table(Fold = fold_id2, Outcome = y_train_she)
+
+rev_fit <- cv.glmnet(
+  x = X_train_she,
+  y = y_train_she,
+  family = "binomial",
+  alpha = 0,
+  foldid = fold_id2,
+  type.measure = "deviance",
+  standardize = TRUE
+)
+
+rev_logit_probs <- as.numeric(predict(
+  rev_fit,
+  newx = X_test_she,
+  s = "lambda.1se",
+  type = "response"
+))
+
+rev_logit_class <- as.integer(rev_logit_probs >= 0.5)
+
+rev_metrics <- get_metrics(
+  actual = sg_test_she$amb_num,
+  predicted = rev_logit_class,
+  probs = rev_logit_probs
+)
+
+print(rev_metrics)
+
+# Attach predictions to sentences and all their original data
+rev_results <- sg_test_she
+rev_results$predicted_probability <- rev_logit_probs
+rev_results$predicted_class <- rev_logit_class
+
+
+roc_sg_she <- roc(sg_test_she$amb_num, 
+                  rev_logit_probs,
+                  levels = c(0, 1),
+                  direction = "<",
+                  quiet = TRUE)
+
+ggroc(roc_sg_she, colour = "purple",  linewidth= 1.2) +
+  geom_abline(intercept = 1, slope = 1, linetype = "dashed", color = "red") +
+  labs(
+    title = paste("Transfer of Possession 'she' pronouns ROC Curve (AUC = ", round(auc(roc_sg_she), 3), ")"),
+    x = "Specificity",
+    y = "Sensitivity"
+  ) +
+  theme_classic()
+with(rev_results, table(
+  Actual = amb_num,
+  Predicted = predicted_class
+))
+
+```
+```{r}
+cal_plot_breaks(
+rev_results,
+truth = amb_num,
+estimate = predicted_probability,
+num_breaks = 10
+) +
+labs(title = 'Calibration Plot',
+subtitle = 'Transfer of Possession-she pronouns')
+
+brier_overall <- mean(
+(rev_results$amb_num - rev_results$predicted_probability)^2,
+na.rm = TRUE
+)
+cat("Overall Brier score:", round(brier_overall, 4), "\n")
+
+```
+
+
+```{r}
+he_logit_probs <- as.numeric(predict(
+  rev_fit,
+  newx = pron_test_he,
+  s = "lambda.1se",
+  type = "response"
+))
+
+he_logit_class <- as.integer(he_logit_probs >= 0.5)
+
+he_metrics <- get_metrics(
+  actual = diff_gender_he$amb_num,
+  predicted = he_logit_class,
+  probs = he_logit_probs
+)
+
+print(he_metrics)
+
+# Attach predictions to sentences and all their original data
+he_results <- sg_he
+he_results$predicted_probability <- he_logit_probs
+he_results$predicted_class <- he_logit_class
+
+with(he_results, table(
+  Actual = amb_num,
+  Predicted = predicted_class
+))
+
+```
+```{r}
+roc_sg_she_he <- roc(sg_he$amb_num, he_logit_probs,
+                     levels = c(0, 1),
+                  direction = "<",
+                  quiet = TRUE)
+
+ggroc(roc_sg_she_he, colour = "darkgreen",  linewidth= 1.2) +
+  geom_abline(intercept = 1, slope = 1, linetype = "dashed", color = "red") +
+  labs(
+    title = paste("TOP She-He ROC Curve (AUC = ", round(auc(roc_sg_she_he), 3), ")"),
+    x = "Specificity",
+    y = "Sensitivity"
+  ) +
+  theme_classic()
+```
+
+```{r}
+pron_test_ic <- as.matrix(
+  ic_he[, colnames(X_train), drop = FALSE]
+)
+cross_logit_probs <- as.numeric(predict(
+  logit_fit,
+  newx = pron_test_ic,
+  s = "lambda.1se",
+  type = "response"
+))
+
+cross_logit_class <- as.integer(cross_logit_probs >= 0.5)
+
+cross_metrics <- get_metrics(
+  actual = ic_he$amb_num,
+  predicted = cross_logit_class,
+  probs = cross_logit_probs
+)
+
+print(cross_metrics)
+
+# Attach predictions to sentences and all their original data
+cross_results <- ic_he
+cross_results$predicted_probability <- cross_logit_probs
+cross_results$predicted_class <- cross_logit_class
+
+with(cross_results, table(
+  Actual = amb_num,
+  Predicted = predicted_class
+))
+```
+
+```{r}
+ic_he <- dat %>%
+  dplyr::filter(type == "implicit causality", pronoun == "he")
+
+stopifnot(
+  !anyNA(ic_he$item_id),
+  !anyNA(ic_he$sentence),
+  !anyNA(ic_he$main_verb),
+  !anyNA(ic_he$amb_num),
+  all(ic_he$ambiguity %in% c("ambiguous", "unambiguous")),
+  all(ic_he$amb_num %in% c(0, 1)),
+  all(grepl("_(am|un)_ic$", ic_he$item_id)),
+  all(stringr::str_count(
+    ic_he$sentence, stringr::regex("\\bhe\\b", ignore_case = TRUE)
+  ) == 1L)
+)
+
+ic_he <- ic_he %>%
+  dplyr::mutate(
+    pair_id = stringr::str_remove(item_id, "_(am|un)_ic$"),
+    continuation = stringr::str_trim(stringr::str_replace(
+      sentence,
+      stringr::regex("^.*?\\bhe\\b", ignore_case = TRUE),
+      ""
+    ))
+  )
+
+# Each item pair must contain exactly one row from each condition.
+pair_check <- ic_he %>%
+  dplyr::group_by(pair_id) %>%
+  dplyr::summarise(
+    n_rows = dplyr::n(),
+    n_conditions = dplyr::n_distinct(ambiguity),
+    .groups = "drop"
+  )
+stopifnot(all(pair_check$n_rows == 2L), all(pair_check$n_conditions == 2L))
+
+# Group by the two endings, rather than the item number. Many item numbers
+# reuse the same endings with different names and main verbs.
+pair_lookup <- ic_he %>%
+  dplyr::select(pair_id, ambiguity, continuation) %>%
+  tidyr::pivot_wider(names_from = ambiguity, values_from = continuation) %>%
+  dplyr::mutate(continuation_pair = paste(ambiguous, unambiguous, sep = " || "))
+
+ic_he <- ic_he %>%
+  dplyr::left_join(
+    pair_lookup %>% dplyr::select(pair_id, continuation_pair),
+    by = "pair_id"
+  )
+
+# A repeated ending must not belong to more than one split group.
+ending_check <- ic_he %>%
+  dplyr::distinct(continuation, continuation_pair) %>%
+  dplyr::count(continuation)
+stopifnot(!anyNA(ic_he$continuation_pair), all(ending_check$n == 1L))
+
+# There are nine continuation pairs in the supplied IC-he data.
+print(pair_lookup %>% dplyr::distinct(ambiguous, unambiguous))
+
+set.seed(2026)
+
+# Sample levels independently. The 0.8 proportion applies to the levels of
+# each variable, rather than to the final number of retained sentences.
+ic_all_verbs <- sort(unique(ic_he$main_verb))
+ic_all_pairs <- sort(unique(ic_he$continuation_pair))
+ic_train_verbs <- sample(ic_all_verbs, floor(0.8 * length(ic_all_verbs)))
+ic_train_pairs <- sample(ic_all_pairs, floor(0.8 * length(ic_all_pairs)))
+ic_test_verbs <- setdiff(ic_all_verbs, ic_train_verbs)
+ic_test_pairs <- setdiff(ic_all_pairs, ic_train_pairs)
+
+in_train_verb_ic <- ic_he$main_verb %in% ic_train_verbs
+in_train_pair_ic <- ic_he$continuation_pair %in% ic_train_pairs
+ic_train_rows <- which(in_train_verb_ic & in_train_pair_ic)
+ic_test_rows <- which(!in_train_verb_ic & !in_train_pair_ic)
+ic_set_aside_rows <- which(xor(in_train_verb_ic, in_train_pair_ic))
+
+stopifnot(
+  length(ic_train_rows) > 0L,
+  length(ic_test_rows) > 0L,
+  length(ic_train_rows) + length(ic_test_rows) +
+    length(ic_set_aside_rows) == nrow(ic_he)
+)
+
+# Explicit assessment indices prevent the mixed rows from entering testing.
+ic_split_he <- rsample::make_splits(
+  x = list(analysis = ic_train_rows, assessment = ic_test_rows),
+  data = ic_he
+)
+ic_train_he <- rsample::analysis(ic_split_he)
+ic_test_he <- rsample::assessment(ic_split_he)
+ic_set_aside_he <- ic_he[ic_set_aside_rows, , drop = FALSE]
+
+# Check both variables, individual endings, and complete sentences.
+# This function is also used inside the tuning loop below.
+assert_ic_holdout <- function(analysis_data, assessment_data) {
+  for (field in c("main_verb", "continuation_pair", "continuation", "sentence")) {
+    overlap <- intersect(analysis_data[[field]], assessment_data[[field]])
+    if (length(overlap) > 0L) {
+      stop("Training/assessment overlap in ", field, call. = FALSE)
+    }
+  }
+  invisible(TRUE)
+}
+assert_ic_holdout(ic_train_he, ic_test_he)
+
+print(tibble(
+  set = c("training", "test", "set aside"),
+  rows = c(nrow(ic_train_he), nrow(ic_test_he), nrow(ic_set_aside_he))
+))
+
+train_ic_he <- data.frame(amb_num = ic_train_he$amb_num)
+train_ic_he$embedding <- as.matrix(
+  ic_train_he[, embedding_cols_ic_he, drop = FALSE]
+)
+
+test_ic_he <- data.frame(amb_num = ic_test_he$amb_num)
+test_ic_he$embedding <- as.matrix(
+  ic_test_he[, embedding_cols_ic_he, drop = FALSE]
+)
+diff_ic_she <-data.frame(amb_num = ic_she$amb_num)
+diff_ic_she$embedding <- as.matrix(
+  ic_she[, embedding_cols_ic_she, drop = FALSE]
+)
+
+```
+
+```{r}
+X_train_ic_he <- train_ic_he$embedding
+X_test_ic_he  <- test_ic_he$embedding
+y_train_ic_he <- train_ic_he$amb_num
+
+pron_ic_she<- as.matrix(
+  ic_she[, colnames(X_train_ic_he), drop = FALSE]
+)
+
+stopifnot(
+  identical(colnames(X_train_ic_he), colnames(pron_ic_she)),
+  all(is.finite(pron_ic_she))
+)
+stopifnot(
+  identical(colnames(X_train_ic_he), colnames(X_test_ic_he)),
+  all(is.finite(X_train_ic_he)),
+  all(is.finite(X_test_ic_he)),
+  !anyNA(y_train_ic_he),
+  all(y_train_ic_he %in% c(0, 1)),
+  length(unique(y_train_ic_he)) == 2L
+)
+
+ 
+stopifnot(min(table(y_train_ic_he)) >= 5L)
+
+set.seed(2026)
+
+
+make_ic_group_folds <- function(values, nfolds = 3L) {
+  levels <- sort(unique(values))
+  stopifnot(!anyNA(levels), length(levels) >= nfolds)
+  level_folds <- sample(rep(seq_len(nfolds), length.out = length(levels)))
+  level_folds[match(values, levels)]
+}
+
+ic_n_group_folds <- 3L
+ic_verb_fold <- make_ic_group_folds(ic_train_he$main_verb, ic_n_group_folds)
+ic_pair_fold <- make_ic_group_folds(ic_train_he$continuation_pair, ic_n_group_folds)
+ic_cv_grid <- expand.grid(
+  verb_fold = seq_len(ic_n_group_folds),
+  pair_fold = seq_len(ic_n_group_folds)
+)
+
+ic_fit_he <- glmnet::glmnet(
+  x = X_train_ic_he,
+  y = y_train_ic_he,
+  family = "binomial",
+  alpha = 0,
+  standardize = TRUE
+)
+ic_lambda_grid <- ic_fit_he$lambda
+
+ic_fold_deviance <- matrix(
+  NA_real_, nrow = nrow(ic_cv_grid), ncol = length(ic_lambda_grid)
+)
+ic_fold_sizes <- integer(nrow(ic_cv_grid))
+ic_validation_coverage <- integer(nrow(ic_train_he))
+ic_cv_splits <- vector("list", nrow(ic_cv_grid))
+ic_cv_details <- vector("list", nrow(ic_cv_grid))
+
+for (f in seq_len(nrow(ic_cv_grid))) {
+  held_verb_fold <- ic_cv_grid$verb_fold[f]
+  held_pair_fold <- ic_cv_grid$pair_fold[f]
+  analysis_rows <- which(
+    ic_verb_fold != held_verb_fold & ic_pair_fold != held_pair_fold
+  )
+  assessment_rows <- which(
+    ic_verb_fold == held_verb_fold & ic_pair_fold == held_pair_fold
+  )
+  # Mixed combinations are unused in THIS validation split. Across the
+  # nine splits, every outer-training row is assessed exactly once.
+  stopifnot(
+    length(analysis_rows) > 0L,
+    length(assessment_rows) > 0L,
+    length(unique(y_train_ic_he[analysis_rows])) == 2L,
+    length(unique(y_train_ic_he[assessment_rows])) == 2L
+  )
+  assert_ic_holdout(
+    ic_train_he[analysis_rows, , drop = FALSE],
+    ic_train_he[assessment_rows, , drop = FALSE]
+  )
+  ic_cv_splits[[f]] <- list(
+    analysis = analysis_rows, assessment = assessment_rows
+  )
+  ic_validation_coverage[assessment_rows] <-
+    ic_validation_coverage[assessment_rows] + 1L
+
+  fold_fit <- glmnet::glmnet(
+    x = X_train_ic_he[analysis_rows, , drop = FALSE],
+    y = y_train_ic_he[analysis_rows],
+    family = "binomial",
+    alpha = 0,
+    lambda = ic_lambda_grid,
+    standardize = TRUE
+  )
+  fold_probs <- as.matrix(predict(
+    fold_fit,
+    newx = X_train_ic_he[assessment_rows, , drop = FALSE],
+    s = ic_lambda_grid,
+    type = "response"
+  ))
+  stopifnot(
+    nrow(fold_probs) == length(assessment_rows),
+    ncol(fold_probs) == length(ic_lambda_grid),
+    all(is.finite(fold_probs))
+  )
+  # Binomial deviance, with clipping solely to avoid log(0).
+  fold_probs <- pmin(pmax(fold_probs, 1e-15), 1 - 1e-15)
+  fold_actual <- matrix(
+    y_train_ic_he[assessment_rows],
+    nrow = length(assessment_rows), ncol = length(ic_lambda_grid)
+  )
+  ic_fold_deviance[f, ] <- colMeans(-2 * (
+    fold_actual * log(fold_probs) +
+      (1 - fold_actual) * log1p(-fold_probs)
+  ))
+  ic_fold_sizes[f] <- length(assessment_rows)
+  ic_cv_details[[f]] <- tibble(
+    split = f,
+    verb_fold = held_verb_fold,
+    pair_fold = held_pair_fold,
+    training = length(analysis_rows),
+    validation = length(assessment_rows),
+    set_aside = nrow(ic_train_he) - length(analysis_rows) - length(assessment_rows)
+  )
+}
+stopifnot(
+  all(ic_validation_coverage == 1L),
+  all(is.finite(ic_fold_deviance))
+)
+ic_cv_details <- dplyr::bind_rows(ic_cv_details)
+print(ic_cv_details)
+
+# Weight by validation-set size, then use the fold-level standard error
+# for the one-standard-error selection rule.
+ic_cv_mean <- apply(
+  ic_fold_deviance, 2L, stats::weighted.mean, w = ic_fold_sizes
+)
+ic_cv_squared_deviation <- sweep(ic_fold_deviance, 2L, ic_cv_mean, "-")^2
+ic_cv_se <- sqrt(apply(
+  ic_cv_squared_deviation, 2L, stats::weighted.mean, w = ic_fold_sizes
+) / (nrow(ic_cv_grid) - 1L))
+
+ic_min_index <- which.min(ic_cv_mean)
+ic_lambda_min <- ic_lambda_grid[ic_min_index]
+ic_lambda_1se <- max(ic_lambda_grid[
+  ic_cv_mean <= ic_cv_mean[ic_min_index] + ic_cv_se[ic_min_index]
+])
+ic_cv_results <- tibble(
+  lambda = ic_lambda_grid,
+  mean_deviance = ic_cv_mean,
+  se_deviance = ic_cv_se
+)
+print(tibble(lambda_min = ic_lambda_min, lambda_1se = ic_lambda_1se))
+
+ic_logit_probs <- as.numeric(predict(
+  ic_fit_he,
+  newx = X_test_ic_he,
+  s = ic_lambda_1se,
+  type = "response"
+))
+
+ic_logit_class <- as.integer(ic_logit_probs >= 0.5)
+
+ic_metrics <- get_metrics(
+  actual = ic_test_he$amb_num,
+  predicted = ic_logit_class,
+  probs = ic_logit_probs
+)
+
+print(ic_metrics)
+
+# Attach predictions to sentences and all their original data
+test_results_ic <- ic_test_he
+test_results_ic$predicted_probability <- ic_logit_probs
+test_results_ic$predicted_class <- ic_logit_class
+with(test_results_ic, table(
+  Actual = amb_num,
+  Predicted = predicted_class
+))
+
+```
+```{r}
+roc_ic_he <- roc(ic_test_he$amb_num, ic_logit_probs,
+                  levels = c(0, 1),
+                  direction = "<",
+                  quiet = TRUE)
+
+ggroc(roc_ic_he, colour = "blue",  linewidth= 1.2) +
+  geom_abline(intercept = 1, slope = 1, linetype = "dashed", color = "red") +
+  labs(
+    title = paste("Implicit Causality He ROC Curve (AUC = ", round(auc(roc_ic_he), 3), ")"),
+    x = "Specificity",
+    y = "Sensitivity"
+  ) +
+  theme_classic()
+
+```
+
+```{r}
+cal_plot_breaks(
+test_results_ic,
+truth = amb_num,
+estimate = predicted_probability,
+num_breaks = 10
+) +
+labs(title = 'Calibration Plot',
+subtitle = 'Implicit Causality-he pronouns')
+
+brier_overall <- mean(
+(test_results_ic$amb_num - test_results_ic$predicted_probability)^2,
+na.rm = TRUE
+)
+cat("Overall Brier score:", round(brier_overall, 4), "\n")
+
+```
+
+
+```{r}
+ic_she_logit_probs <- as.numeric(predict(
+  ic_fit_he,
+  newx = pron_ic_she,
+  s = ic_lambda_1se,
+  type = "response"
+))
+
+ic_she_logit_class <- as.integer(ic_she_logit_probs >= 0.5)
+
+ic_she_metrics <- get_metrics(
+  actual = ic_she$amb_num,
+  predicted = ic_she_logit_class,
+  probs = ic_she_logit_probs
+)
+print(ic_she_metrics)
+
+table(
+  Actual = ic_she$amb_num,
+  Predicted = ic_she_logit_class
+)
+
+```
+```{r}
+ic_cross_logit_probs <- as.numeric(predict(
+  ic_fit_he,
+  newx = pron_test_he,
+  s = ic_lambda_1se,
+  type = "response"
+))
+
+ic_cross_logit_class <- as.integer(ic_cross_logit_probs >= 0.5)
+
+ic_cross_metrics <- get_metrics(
+  actual = sg_he$amb_num,
+  predicted = ic_cross_logit_class,
+  probs = ic_cross_logit_probs
+)
+print(ic_cross_metrics)
+sg_ic_results <- sg_he
+sg_ic_results$predicted_probability <- ic_cross_logit_probs
+sg_ic_results$predicted_class <- ic_cross_logit_class
+with(sg_ic_results, table(
+  Actual = amb_num,
+  Predicted = predicted_class
+))
+```
+```{r}
+sg_ic_logit_probs <- as.numeric(predict(
+  logit_fit,
+  newx = pron_test_ic,
+  s = "lambda.1se",
+  type = "response"
+))
+
+sg_ic_logit_class <- as.integer(sg_ic_logit_probs >= 0.5)
+
+sg_ic_metrics <- get_metrics(
+  actual = ic_he$amb_num,
+  predicted = sg_ic_logit_class,
+  probs = sg_ic_logit_probs
+)
+
+print(sg_ic_metrics)
+
+# Attach predictions to sentences and all their original data
+sg_ic_results <- ic_he
+sg_ic_results$predicted_probability <- sg_ic_logit_probs
+sg_ic_results$predicted_class <- sg_ic_logit_class
+with(sg_ic_results, table(
+  Actual = amb_num,
+  Predicted = predicted_class
+))
+```
+
+```{r}
+ic_she <- dat %>%
+  dplyr::filter(type == "implicit causality", pronoun == "she")
+
+stopifnot(
+  !anyNA(ic_she$item_id),
+  !anyNA(ic_she$sentence),
+  !anyNA(ic_she$main_verb),
+  !anyNA(ic_she$amb_num),
+  all(ic_she$ambiguity %in% c("ambiguous", "unambiguous")),
+  all(ic_she$amb_num %in% c(0, 1)),
+  all(grepl("_(am|un)_ic$", ic_she$item_id)),
+  all(stringr::str_count(
+    ic_she$sentence, stringr::regex("\\bshe\\b", ignore_case = TRUE)
+  ) == 1L)
+)
+
+ic_she <- ic_she %>%
+  dplyr::mutate(
+    pair_id = stringr::str_remove(item_id, "_(am|un)_ic$"),
+    continuation = stringr::str_trim(stringr::str_replace(
+      sentence,
+      stringr::regex("^.*?\\bshe\\b", ignore_case = TRUE),
+      ""
+    ))
+  )
+
+# Each item pair must contain exactly one row from each condition.
+pair_check <- ic_she %>%
+  dplyr::group_by(pair_id) %>%
+  dplyr::summarise(
+    n_rows = dplyr::n(),
+    n_conditions = dplyr::n_distinct(ambiguity),
+    .groups = "drop"
+  )
+stopifnot(all(pair_check$n_rows == 2L), all(pair_check$n_conditions == 2L))
+
+# Group by the two endings, rather than the item number. Many item numbers
+# reuse the same endings with different names and main verbs.
+pair_lookup <- ic_she %>%
+  dplyr::select(pair_id, ambiguity, continuation) %>%
+  tidyr::pivot_wider(names_from = ambiguity, values_from = continuation) %>%
+  dplyr::mutate(continuation_pair = paste(ambiguous, unambiguous, sep = " || "))
+
+ic_she <- ic_she %>%
+  dplyr::left_join(
+    pair_lookup %>% dplyr::select(pair_id, continuation_pair),
+    by = "pair_id"
+  )
+
+# A repeated ending must not belong to more than one split group.
+ending_check2 <- ic_she %>%
+  dplyr::distinct(continuation, continuation_pair) %>%
+  dplyr::count(continuation)
+stopifnot(!anyNA(ic_she$continuation_pair), all(ending_check2$n == 1L))
+
+# There are nine continuation pairs in the supplied IC-he data.
+print(pair_lookup %>% dplyr::distinct(ambiguous, unambiguous))
+
+set.seed(2026)
+
+# Sample levels independently. The 0.8 proportion applies to the levels of
+# each variable, rather than to the final number of retained sentences.
+ic_she_all_verbs <- sort(unique(ic_she$main_verb))
+ic_she_all_pairs <- sort(unique(ic_she$continuation_pair))
+ic_she_train_verbs <- sample(ic_she_all_verbs, floor(0.8 * length(ic_she_all_verbs)))
+ic_she_train_pairs <- sample(ic_she_all_pairs, floor(0.8 * length(ic_she_all_pairs)))
+ic_she_test_verbs <- setdiff(ic_she_all_verbs, ic_she_train_verbs)
+ic_she_test_pairs <- setdiff(ic_she_all_pairs, ic_she_train_pairs)
+
+in_train_verb_ic_she <- ic_she$main_verb %in% ic_she_train_verbs
+in_train_pair_ic_she <- ic_she$continuation_pair %in% ic_she_train_pairs
+ic_she_train_rows <- which(in_train_verb_ic_she & in_train_pair_ic_she)
+ic_she_test_rows <- which(!in_train_verb_ic_she & !in_train_pair_ic_she)
+ic_she_set_aside_rows <- which(xor(in_train_verb_ic_she, in_train_pair_ic_she))
+
+stopifnot(
+  length(ic_she_train_rows) > 0L,
+  length(ic_she_test_rows) > 0L,
+  length(ic_she_train_rows) + length(ic_she_test_rows) +
+    length(ic_she_set_aside_rows) == nrow(ic_she)
+)
+
+# Explicit assessment indices prevent the mixed rows from entering testing.
+ic_split_she <- rsample::make_splits(
+  x = list(analysis = ic_she_train_rows, assessment = ic_she_test_rows),
+  data = ic_she
+)
+ic_train_she <- rsample::analysis(ic_split_she)
+ic_test_she <- rsample::assessment(ic_split_she)
+ic_set_aside_she <- ic_she[ic_she_set_aside_rows, , drop = FALSE]
+
+
+assert_ic_holdout(ic_train_she, ic_test_she)
+
+print(tibble(
+  set = c("training", "test", "set aside"),
+  rows = c(nrow(ic_train_she), nrow(ic_test_she), nrow(ic_set_aside_she))
+))
+
+train_ic_she <- data.frame(amb_num = ic_train_she$amb_num)
+train_ic_she$embedding <- as.matrix(
+  ic_train_she[, embedding_cols_ic_she, drop = FALSE]
+)
+
+test_ic_she <- data.frame(amb_num = ic_test_she$amb_num)
+test_ic_she$embedding <- as.matrix(
+  ic_test_she[, embedding_cols_ic_she, drop = FALSE]
+)
+diff_ic_he <-data.frame(amb_num = ic_he$amb_num)
+diff_ic_he$embedding <- as.matrix(
+  ic_he[, embedding_cols_ic_he, drop = FALSE]
+)
+
+```
+```{r}
+X_train_ic_she <- train_ic_she$embedding
+X_test_ic_she  <- test_ic_she$embedding
+y_train_ic_she <- train_ic_she$amb_num
+
+pron_ic_he<- as.matrix(
+  ic_he[, colnames(X_train_ic_she), drop = FALSE]
+)
+
+stopifnot(
+  identical(colnames(X_train_ic_she), colnames(pron_ic_he)),
+  all(is.finite(pron_ic_he))
+)
+stopifnot(
+  identical(colnames(X_train_ic_she), colnames(X_test_ic_she)),
+  all(is.finite(X_train_ic_she)),
+  all(is.finite(X_test_ic_she)),
+  !anyNA(y_train_ic_she),
+  all(y_train_ic_she %in% c(0, 1)),
+  length(unique(y_train_ic_she)) == 2L
+)
+
+ 
+stopifnot(min(table(y_train_ic_she)) >= 5L)
+
+set.seed(2026)
+
+
+ic_she_n_group_folds <- 3L
+ic_she_verb_fold <- make_ic_group_folds(ic_train_she$main_verb, ic_she_n_group_folds)
+ic_she_pair_fold <- make_ic_group_folds(ic_train_she$continuation_pair, ic_she_n_group_folds)
+ic_she_cv_grid <- expand.grid(
+  verb_fold = seq_len(ic_she_n_group_folds),
+  pair_fold = seq_len(ic_she_n_group_folds)
+)
+
+# As with cv.glmnet, obtain a shared lambda path from the outer training
+# data. This fit is also the final model; the outer test data are unused.
+ic_fit_she <- glmnet::glmnet(
+  x = X_train_ic_she,
+  y = y_train_ic_she,
+  family = "binomial",
+  alpha = 0,
+  standardize = TRUE
+)
+ic_she_lambda_grid <- ic_fit_she$lambda
+
+ic_she_fold_deviance <- matrix(
+  NA_real_, nrow = nrow(ic_she_cv_grid), ncol = length(ic_she_lambda_grid)
+)
+ic_she_fold_sizes <- integer(nrow(ic_she_cv_grid))
+ic_she_validation_coverage <- integer(nrow(ic_train_she))
+ic_she_cv_splits <- vector("list", nrow(ic_she_cv_grid))
+ic_she_cv_details <- vector("list", nrow(ic_she_cv_grid))
+
+for (f in seq_len(nrow(ic_she_cv_grid))) {
+  held_she_verb_fold <- ic_she_cv_grid$verb_fold[f]
+  held_she_pair_fold <- ic_she_cv_grid$pair_fold[f]
+  she_analysis_rows <- which(
+    ic_she_verb_fold != held_she_verb_fold & ic_she_pair_fold != held_she_pair_fold
+  )
+  she_assessment_rows <- which(
+    ic_she_verb_fold == held_she_verb_fold & ic_she_pair_fold == held_she_pair_fold
+  )
+  # Mixed combinations are unused in validation split. 
+  stopifnot(
+    length(she_analysis_rows) > 0L,
+    length(she_assessment_rows) > 0L,
+    length(unique(y_train_ic_she[she_analysis_rows])) == 2L,
+    length(unique(y_train_ic_she[she_assessment_rows])) == 2L
+  )
+  assert_ic_holdout(
+    ic_train_she[she_analysis_rows, , drop = FALSE],
+    ic_train_she[she_assessment_rows, , drop = FALSE]
+  )
+  ic_she_cv_splits[[f]] <- list(
+    analysis = she_analysis_rows, assessment = she_assessment_rows
+  )
+  ic_she_validation_coverage[she_assessment_rows] <-
+    ic_she_validation_coverage[she_assessment_rows] + 1L
+
+  she_fold_fit <- glmnet::glmnet(
+    x = X_train_ic_she[she_analysis_rows, , drop = FALSE],
+    y = y_train_ic_she[she_analysis_rows],
+    family = "binomial",
+    alpha = 0,
+    lambda = ic_she_lambda_grid,
+    standardize = TRUE
+  )
+  she_fold_probs <- as.matrix(predict(
+    she_fold_fit,
+    newx = X_train_ic_she[she_assessment_rows, , drop = FALSE],
+    s = ic_she_lambda_grid,
+    type = "response"
+  ))
+  stopifnot(
+    nrow(she_fold_probs) == length(she_assessment_rows),
+    ncol(she_fold_probs) == length(ic_she_lambda_grid),
+    all(is.finite(she_fold_probs))
+  )
+  # Binomial deviance, with clipping solely to avoid log(0).
+  she_fold_probs <- pmin(pmax(she_fold_probs, 1e-15), 1 - 1e-15)
+  she_fold_actual <- matrix(
+    y_train_ic_she[she_assessment_rows],
+    nrow = length(she_assessment_rows), ncol = length(ic_she_lambda_grid)
+  )
+  ic_she_fold_deviance[f, ] <- colMeans(-2 * (
+    she_fold_actual * log(she_fold_probs) +
+      (1 - she_fold_actual) * log1p(-she_fold_probs)
+  ))
+  ic_she_fold_sizes[f] <- length(she_assessment_rows)
+  ic_she_cv_details[[f]] <- tibble(
+    she_split = f,
+    she_verb_fold = held_she_verb_fold,
+    she_pair_fold = held_she_pair_fold,
+    she_training = length(she_analysis_rows),
+    she_validation = length(she_assessment_rows),
+    she_set_aside = nrow(ic_train_she) - length(she_analysis_rows) - length(she_assessment_rows)
+  )
+}
+stopifnot(
+  all(ic_she_validation_coverage == 1L),
+    all(is.finite(ic_she_fold_deviance))
+)
+ic_she_cv_details <- dplyr::bind_rows(ic_she_cv_details)
+print(ic_she_cv_details)
+
+
+ic_she_cv_mean <- apply(
+  ic_she_fold_deviance, 2L, stats::weighted.mean, w = ic_she_fold_sizes
+)
+ic_she_cv_squared_deviation <- sweep(ic_she_fold_deviance, 2L, ic_she_cv_mean, "-")^2
+ic_she_cv_se <- sqrt(apply(
+  ic_she_cv_squared_deviation, 2L, stats::weighted.mean, w = ic_she_fold_sizes
+) / (nrow(ic_she_cv_grid) - 1L))
+
+ic_she_min_index <- which.min(ic_she_cv_mean)
+ic_she_lambda_min <- ic_she_lambda_grid[ic_she_min_index]
+ic_she_lambda_1se <- max(ic_she_lambda_grid[
+ic_she_cv_mean <= ic_she_cv_mean[ic_she_min_index] + ic_she_cv_se[ic_she_min_index]])
+
+ic_she_cv_results <- tibble(
+  lambda = ic_she_lambda_grid,
+  mean_deviance = ic_she_cv_mean,
+  se_deviance = ic_she_cv_se
+)
+print(tibble(lambda_min = ic_she_lambda_min, lambda_1se = ic_she_lambda_1se))
+
+ic_she_logit_probs <- as.numeric(predict(
+  ic_fit_she,
+  newx = X_test_ic_she,
+  s = ic_she_lambda_1se,
+  type = "response"
+))
+
+ic_she_logit_class <- as.integer(ic_she_logit_probs >= 0.5)
+
+ic_she_metrics <- get_metrics(
+  actual = ic_test_she$amb_num,
+  predicted = ic_she_logit_class,
+  probs = ic_she_logit_probs
+)
+
+print(ic_she_metrics)
+
+# Attach predictions to sentences and all their original data
+test_results_ic_she <- ic_test_she
+test_results_ic_she$predicted_probability <- ic_she_logit_probs
+test_results_ic_she$predicted_class <- ic_she_logit_class
+
+with(test_results_ic_she, table(
+  Actual = amb_num,
+  Predicted = predicted_class
+))
+
+```
+
+
+
+```{r}
+cal_plot_breaks(
+test_results_ic_she,
+truth = amb_num,
+estimate = predicted_probability,
+num_breaks = 10
+) +
+labs(title = 'Calibration Plot',
+subtitle = 'Implicit Causality-she pronouns')
+
+brier_overall <- mean(
+(test_results_ic_she$amb_num - test_results_ic_she$predicted_probability)^2,
+na.rm = TRUE
+)
+cat("Overall Brier score:", round(brier_overall, 4), "\n")
+
+```
+
+```{r}
+ic_she_logit_probs <- as.numeric(predict(
+  ic_fit_she,
+  newx = pron_test_ic,
+  s = ic_she_lambda_1se,
+  type = "response"
+))
+
+ic_she_logit_class <- as.integer(ic_she_logit_probs >= 0.5)
+
+ic_she_metrics <- get_metrics(
+  actual = ic_he$amb_num,
+  predicted = ic_she_logit_class,
+  probs = ic_she_logit_probs
+)
+print(ic_she_metrics)
+
+ic_she_results <- ic_he
+ic_she_results$predicted_probability <- ic_she_logit_probs
+ic_she_results$predicted_class <- ic_she_logit_class
+
+with(ic_she_results, table(
+  Actual = amb_num,
+  Predicted = predicted_class
+))
+
+```
+```{r}
+
+
+```
+```{r}
+
+```
+
+Note that the `echo = FALSE` parameter was added to the code chunk to prevent printing of the R code that generated the plot.

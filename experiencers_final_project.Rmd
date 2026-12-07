@@ -1,0 +1,602 @@
+---
+title: "final_project"
+output: html_document
+date: "2026-11-25"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+library(tidyverse)
+library(rsample)
+library(glmnet)
+library(pROC)
+library(broom)
+library(scales)
+library(Rmisc)
+library(probably)
+
+df <- read.csv(
+  "C:\\Users\\JRK\\OneDrive\\Desktop\\Data\\educ790_ai_quant_methods\\experiencer_embeddings.csv",
+  stringsAsFactors = FALSE,
+  check.names = FALSE,
+  fileEncoding = "UTF-8"
+)
+
+ic_he<-read_csv("C:\\Users\\JRK\\OneDrive\\Desktop\\Data\\educ790_ai_quant_methods\\code\\final_project_files\\ic_he.csv")
+sg_he<-read_csv("C:\\Users\\JRK\\OneDrive\\Desktop\\Data\\educ790_ai_quant_methods\\code\\final_project_files\\sg_he.csv")
+```
+```{r}
+get_metrics <- function(actual, predicted, probs) {
+  cm <- table(
+    factor(predicted, levels = c(0, 1)),
+    factor(actual,    levels = c(0, 1))
+  )
+  
+  TN <- cm["0", "0"]
+  FP <- cm["1", "0"]
+  FN <- cm["0", "1"]
+  TP <- cm["1", "1"]
+  
+  sensitivity <- ifelse((TP + FN) > 0, TP / (TP + FN), NA_real_)
+  specificity <- ifelse((TN + FP) > 0, TN / (TN + FP), NA_real_)
+  accuracy    <- sum(diag(cm)) / sum(cm)
+  precision   <- ifelse((TP + FP) > 0, TP / (TP + FP), NA_real_)
+  
+  roc_obj <- pROC::roc(
+  actual, probs,
+  levels = c(0, 1),
+  direction = "<",
+  quiet = TRUE
+)
+  auc_val <- as.numeric(auc(roc_obj))
+  
+  tibble(
+    Sensitivity = sensitivity,
+    Specificity = specificity,
+    Accuracy    = accuracy,
+    Precision   = precision,
+    AUC         = auc_val
+  )
+}
+```
+
+## R Markdown
+
+This is an R Markdown document. Markdown is a simple formatting syntax for authoring HTML, PDF, and MS Word documents. For more details on using R Markdown see <http://rmarkdown.rstudio.com>.
+
+When you click the **Knit** button a document will be generated that includes both content as well as the output of any embedded R code chunks within the document. You can embed an R code chunk like this:
+
+```{r cars}
+df_clean <- df %>% 
+  distinct(sentence, .keep_all = TRUE)
+emb_cols<- grep("^emb_[0-9]+$", names(df_clean), value = TRUE)
+
+X_exp <- as.matrix(df_clean[, emb_cols, drop = FALSE])
+storage.mode(X_exp) <- "double"
+
+# Check the number of embeddings and dimensions
+dim(X_exp)
+stopifnot(!anyNA(X_exp), all(is.finite(X_exp)))
+
+```
+
+## Including Plots
+
+You can also embed plots, for example:
+
+```{r pressure, echo=FALSE}
+df_clean<-df_clean %>% mutate(amb_num=if_else(ambiguity=="ambiguous",1,0))
+exp_he<-df_clean %>% filter(type=="experiencer"&pronoun=="he")
+exp_she<-df_clean %>% filter(type=="experiencer"&pronoun=="she")
+table(df_clean$ambiguity,df_clean$embedded_verb)
+df_clean %>% dplyr::count(ambiguity)
+```
+```{r}
+emb_cols_exp_he<- grep(
+  "^emb_[0-9]+$",
+  names(exp_he),
+  value = TRUE
+)
+
+stopifnot(length(emb_cols_exp_he) > 0L)
+
+emb_cols_exp_she<- grep(
+  "^emb_[0-9]+$",
+  names(exp_she),
+  value = TRUE
+)
+
+stopifnot(length(emb_cols_exp_she) > 0L)
+
+emb_cols_ic_he<- grep(
+  "^emb_[0-9]+$",
+  names(ic_he),
+  value = TRUE
+)
+
+stopifnot(length(emb_cols_ic_he) > 0L)
+
+emb_cols_sg_he<- grep(
+  "^emb_[0-9]+$",
+  names(sg_he),
+  value = TRUE
+)
+
+stopifnot(length(emb_cols_sg_he) > 0L)
+
+
+
+```
+
+```{r}
+set.seed(2026)
+
+exp_split <- group_initial_split(
+  exp_he,
+  prop = 0.8,
+  group="embedded_verb"
+)
+
+exp_he_train <- training(exp_split)
+exp_he_test  <- testing(exp_split)
+
+exp_he_train_model <- data.frame(amb_num = exp_he_train$amb_num)
+exp_he_train_model$embedding <- as.matrix(
+  exp_he_train[, emb_cols_exp_he, drop = FALSE]
+)
+
+exp_he_test_model <- data.frame(amb_num = exp_he_test$amb_num)
+exp_he_test_model$embedding <- as.matrix(
+  exp_he_test[, emb_cols_exp_he, drop = FALSE]
+)
+exp_diff_gender<-data.frame(amb_num = exp_she$amb_num)
+exp_diff_gender$embedding <- as.matrix(
+  exp_she[, emb_cols_exp_she, drop = FALSE]
+)
+exp_diff_ic<-data.frame(amb_num = ic_he$amb_num)
+exp_diff_ic$embedding <- as.matrix(
+  ic_he[, emb_cols_ic_he, drop = FALSE]
+)
+exp_diff_sg<-data.frame(amb_num = sg_he$amb_num)
+exp_diff_sg$embedding <- as.matrix(
+  sg_he[, emb_cols_sg_he, drop = FALSE]
+)
+
+
+```
+
+```{r}
+
+X_train_exp_he <- exp_he_train_model$embedding
+X_test_exp_he  <- exp_he_test_model$embedding
+y_train_exp_he <- exp_he_train_model$amb_num
+
+pron_test_exp_she <- as.matrix(
+  exp_she[, colnames(X_train_exp_he), drop = FALSE]
+)
+
+stopifnot(
+  identical(colnames(X_train_exp_he), colnames(pron_test_exp_she)),
+  all(is.finite(pron_test_exp_she))
+)
+stopifnot(
+  identical(colnames(X_train_exp_he), colnames(X_test_exp_he)),
+  all(is.finite(X_train_exp_he)),
+  all(is.finite(X_test_exp_he)),
+  !anyNA(y_train_exp_he),
+  all(y_train_exp_he %in% c(0, 1)),
+  length(unique(y_train_exp_he)) == 2L
+)
+
+ 
+stopifnot(min(table(y_train_exp_he)) >= 5L)
+
+set.seed(2026)
+
+# Assign whole verbs to folds
+exp_verbs <- unique(exp_he_train$embedded_verb)
+stopifnot(length(exp_verbs) >= 5L, !anyNA(exp_verbs))
+
+exp_verb_fold <- sample(rep(1:5, length.out = length(exp_verbs)))
+
+# Each training row gets the fold assigned to its verb
+exp_fold_id <- exp_verb_fold[
+  match(exp_he_train$embedded_verb, exp_verbs)
+]
+
+# Check that every fold contains both outcomes
+fold_counts <- table(
+  Fold = exp_fold_id,
+  Outcome = y_train_exp_he
+)
+stopifnot(all(fold_counts > 0L))
+exp_he_fit <- cv.glmnet(
+  x = X_train_exp_he,
+  y = y_train_exp_he,
+  family = "binomial",
+  alpha = 0,
+  foldid = exp_fold_id,
+  type.measure = "deviance",
+  standardize = TRUE
+)
+
+exp_logit_probs <- as.numeric(predict(
+  exp_he_fit,
+  newx = X_test_exp_he,
+  s = "lambda.1se",
+  type = "response"
+))
+
+exp_logit_class <- as.integer(exp_logit_probs >= 0.5)
+
+exp_metrics <- get_metrics(
+  actual = exp_he_test$amb_num,
+  predicted = exp_logit_class,
+  probs = exp_logit_probs
+)
+
+print(exp_metrics)
+
+# Attach predictions to sentences and all their original data
+test_results <- exp_he_test
+test_results$predicted_probability <- exp_logit_probs
+test_results$predicted_class <- exp_logit_class
+
+with(test_results, table(
+  Actual = amb_num,
+  Predicted = predicted_class
+))
+
+```
+```{r}
+cal_plot_breaks(
+test_results,
+truth = amb_num,
+estimate = predicted_probability,
+num_breaks = 10
+) +
+labs(title = 'Calibration Plot',
+subtitle = 'Experiencer-he pronouns')
+
+brier_overall <- mean(
+(test_results$amb_num - test_results$predicted_probability)^2,
+na.rm = TRUE
+)
+cat("Overall Brier score:", round(brier_overall, 4), "\n")
+
+```
+
+
+```{r}
+roc_exp_he <- roc(exp_he_test$amb_num, exp_logit_probs,
+                  levels = c(0, 1),
+                  direction = "<",
+                  quiet = TRUE)
+
+ggroc(roc_exp_he, colour = "blue",  linewidth= 1.2) +
+  geom_abline(intercept = 1, slope = 1, linetype = "dashed", color = "red") +
+  labs(
+    title = paste("Experiencer He ROC Curve (AUC = ", round(auc(roc_exp_he), 3), ")"),
+    x = "Specificity",
+    y = "Sensitivity"
+  ) +
+  theme_classic()
+
+```
+
+```{r}
+exp_diff_logit_probs <- as.numeric(predict(
+  exp_he_fit,
+  newx = pron_test_exp_she,
+  s = "lambda.1se",
+  type = "response"
+))
+
+exp_diff_logit_class <- as.integer(exp_diff_logit_probs >= 0.5)
+
+exp_diff_metrics <- get_metrics(
+  actual = exp_diff_gender$amb_num,
+  predicted = exp_diff_logit_class,
+  probs = exp_diff_logit_probs
+)
+
+print(exp_diff_metrics)
+
+# Attach predictions to sentences and all their original data
+exp_diff_results <- exp_she
+exp_diff_results$predicted_probability <- exp_diff_logit_probs
+exp_diff_results$predicted_class <- exp_diff_logit_class
+
+with(exp_diff_results, table(
+  Actual = amb_num,
+  Predicted = predicted_class
+))
+```
+```{r}
+set.seed(2026)
+
+
+exp_split_she <- group_initial_split(
+  exp_she,
+  prop = 0.8,
+  group = "embedded_verb"
+)
+
+exp_she_train <- training(exp_split_she)
+exp_she_test  <- testing(exp_split_she)
+
+
+X_train_exp_she <- as.matrix(
+  exp_she_train[, emb_cols_exp_she, drop = FALSE]
+)
+
+X_test_exp_she <- as.matrix(
+  exp_she_test[, emb_cols_exp_she, drop = FALSE]
+)
+
+y_train_exp_she <- exp_she_train$amb_num
+
+pron_test_exp_he <- as.matrix(
+  exp_he[, colnames(X_train_exp_she), drop = FALSE]
+)
+
+stopifnot(
+  identical(
+    colnames(X_train_exp_she),
+    colnames(pron_test_exp_he)
+  ),
+  all(is.finite(X_train_exp_she)),
+  all(is.finite(pron_test_exp_he)),
+  !anyNA(y_train_exp_she),
+  all(y_train_exp_she %in% c(0, 1)),
+  length(unique(y_train_exp_she)) == 2L
+)
+
+set.seed(2026)
+
+exp_verbs_she <- unique(exp_she_train$embedded_verb)
+stopifnot(
+  length(exp_verbs_she) >= 5L,
+  !anyNA(exp_verbs_she)
+)
+
+exp_verb_fold_she <- sample(
+  rep(1:5, length.out = length(exp_verbs_she))
+)
+
+exp_fold_id_she <- exp_verb_fold_she[
+  match(exp_she_train$embedded_verb, exp_verbs_she)
+]
+
+fold_counts_she <- table(
+  Fold = exp_fold_id_she,
+  Outcome = y_train_exp_she
+)
+
+stopifnot(all(fold_counts_she > 0L))
+```
+
+```{r}
+exp_she_fit <- cv.glmnet(
+  x = X_train_exp_she,
+  y = y_train_exp_she,
+  family = "binomial",
+  alpha = 0,
+  foldid = exp_fold_id_she,
+  type.measure = "deviance",
+  standardize = TRUE
+)
+exp_she_to_she_probs <- as.numeric(predict(
+  exp_she_fit,
+  newx = X_test_exp_she,
+  s = "lambda.1se",
+  type = "response"
+))
+
+exp_she_to_she_class <- as.integer(
+  exp_she_to_she_probs >= 0.5
+)
+
+stopifnot(
+  length(exp_she_to_she_probs) == nrow(exp_she_test)
+)
+exp_she_to_she_metrics <- get_metrics(
+  actual = exp_she_test$amb_num,
+  predicted = exp_she_to_she_class,
+  probs = exp_she_to_she_probs
+)
+
+print(exp_she_to_she_metrics)
+
+# Attach predictions to the held-out she-pronoun data
+exp_she_to_she_results <- exp_she_test
+exp_she_to_she_results$predicted_probability <- exp_she_to_she_probs
+exp_she_to_she_results$predicted_class <- exp_she_to_she_class
+
+with(exp_she_to_she_results, table(
+  Actual = amb_num,
+  Predicted = predicted_class
+))
+```
+```{r}
+test_results %>%
+  mutate(calibration_truth = factor(amb_num, levels = c(0, 1))) %>%
+  probably::cal_plot_breaks(
+    truth = calibration_truth,
+    estimate = predicted_probability,
+    event_level = "second",
+    num_breaks = 10
+  ) +
+  labs(
+    title = "Calibration Plot",
+    subtitle = "Experiencer-she pronouns"
+  )
+
+brier_overall <- mean(
+(exp_she_to_she_results$amb_num - exp_she_to_she_results$predicted_probability)^2,
+na.rm = TRUE
+)
+cat("Overall Brier score:", round(brier_overall, 4), "\n")
+
+```
+
+
+```{r}
+roc_exp_she <- roc(exp_she_test$amb_num, exp_she_to_she_probs,
+                   levels = c(0, 1),
+                  direction = "<",
+                  quiet = TRUE)
+
+
+ggroc(roc_exp_she, colour = "blue",  linewidth= 1.2) +
+  geom_abline(intercept = 1, slope = 1, linetype = "dashed", color = "red") +
+  labs(
+    title = paste("Experiencer She ROC Curve (AUC = ", round(auc(roc_exp_she), 3), ")"),
+    x = "Specificity",
+    y = "Sensitivity"
+  ) +
+  theme_classic()
+
+```
+
+
+```{r}
+# Test the she-trained model on he-pronoun data
+exp_she_to_he_probs <- as.numeric(predict(
+  exp_she_fit,
+  newx = pron_test_exp_he,
+  s = "lambda.1se",
+  type = "response"
+))
+
+exp_she_to_he_class <- as.integer(
+  exp_she_to_he_probs >= 0.5
+)
+
+stopifnot(
+  length(exp_she_to_he_probs) == nrow(exp_he)
+)
+
+exp_she_to_he_metrics <- get_metrics(
+  actual = exp_he$amb_num,
+  predicted = exp_she_to_he_class,
+  probs = exp_she_to_he_probs
+)
+
+print(exp_she_to_he_metrics)
+
+# Attach predictions to the original he-pronoun data
+exp_she_to_he_results <- exp_he
+exp_she_to_he_results$predicted_probability <- exp_she_to_he_probs
+exp_she_to_he_results$predicted_class <- exp_she_to_he_class
+
+with(exp_she_to_he_results, table(
+  Actual = amb_num,
+  Predicted = predicted_class
+))
+
+```
+```{r}
+# Prepare the IC-he embeddings
+X_ic_he_transfer <- as.matrix(
+  ic_he[, colnames(X_train_exp_he), drop = FALSE]
+)
+
+stopifnot(
+  all(is.finite(X_ic_he_transfer)),
+  nrow(X_ic_he_transfer) == length(ic_he$amb_num),
+  !anyNA(ic_he$amb_num)
+)
+
+# Predict using the experiencer-trained model
+exp_to_ic_he_probs <- as.numeric(predict(
+  exp_he_fit,
+  newx = X_ic_he_transfer,
+  s = "lambda.1se",
+  type = "response"
+))
+
+exp_to_ic_he_class <- as.integer(
+  exp_to_ic_he_probs >= 0.5
+)
+
+# Evaluate against the IC-he outcomes
+exp_to_ic_he_metrics <- get_metrics(
+  actual = ic_he$amb_num,
+  predicted = exp_to_ic_he_class,
+  probs = exp_to_ic_he_probs
+)
+
+print(exp_to_ic_he_metrics)
+
+# Attach predictions to the original IC-he data
+exp_to_ic_he_results <- ic_he
+exp_to_ic_he_results$predicted_probability <- exp_to_ic_he_probs
+exp_to_ic_he_results$predicted_class <- exp_to_ic_he_class
+
+with(exp_to_ic_he_results, table(
+  Actual = amb_num,
+  Predicted = predicted_class
+))
+```
+```{r}
+exp_to_ic_he_results %>%
+  dplyr::group_by(amb_num) %>%
+  dplyr::summarise(
+    mean_probability = mean(predicted_probability),
+    min_probability = min(predicted_probability),
+    max_probability = max(predicted_probability),
+    .groups = "drop"
+  )
+```
+```{r}
+# Prepare the source-goal he embeddings
+X_sg_he_transfer <- as.matrix(
+  sg_he[, colnames(X_train_exp_he), drop = FALSE]
+)
+
+stopifnot(
+  all(is.finite(X_sg_he_transfer)),
+  nrow(X_sg_he_transfer) == length(sg_he$amb_num),
+  !anyNA(sg_he$amb_num),
+  all(sg_he$amb_num %in% c(0, 1))
+)
+
+# Predict using the experiencer-trained model
+exp_to_sg_he_probs <- as.numeric(predict(
+  exp_he_fit,
+  newx = X_sg_he_transfer,
+  s = "lambda.1se",
+  type = "response"
+))
+
+exp_to_sg_he_class <- as.integer(
+  exp_to_sg_he_probs >= 0.5
+)
+
+# Evaluate against the source-goal he outcomes
+exp_to_sg_he_metrics <- get_metrics(
+  actual = sg_he$amb_num,
+  predicted = exp_to_sg_he_class,
+  probs = exp_to_sg_he_probs
+)
+
+print(exp_to_sg_he_metrics)
+
+# Attach predictions to the original source-goal he data
+exp_to_sg_he_results <- sg_he
+exp_to_sg_he_results$predicted_probability <- exp_to_sg_he_probs
+exp_to_sg_he_results$predicted_class <- exp_to_sg_he_class
+
+# Show both prediction categories, including any zero counts
+with(exp_to_sg_he_results, table(
+  Actual = factor(amb_num, levels = c(0, 1)),
+  Predicted = factor(predicted_class, levels = c(0, 1))
+))
+```
+
+```{r}
+
+```
+
